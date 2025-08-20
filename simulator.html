@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Simulador de Sprites — Overlay shift & compress</title>
+<style>
+  :root { --bg:#0f172a; --muted:#1f2937; --text:#e5e7eb; --accent:#22d3ee; }
+  html, body { height:100%; }
+  body {
+    margin:0; font-family:system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+    background:var(--bg); color:var(--text); display:flex; align-items:center; justify-content:center;
+  }
+  .wrap { width:min(1100px, 94vw); display:grid; gap:16px; padding-top: 1800px; grid-template-columns:1fr 1fr; }
+  .card {
+    background:linear-gradient(180deg, rgba(255,255,255,0.05), rgba(255,255,255,0.02));
+    border:1px solid rgba(255,255,255,0.08);
+    border-radius:16px; padding:16px; box-shadow:0 10px 30px rgba(0,0,0,0.25);
+  }
+  .title { font-weight:700; font-size:18px; margin:0 0 8px; color:#fff; }
+  .dropzone {
+    border:2px dashed rgba(255,255,255,0.25);
+    border-radius:14px; padding:20px; text-align:center; transition:0.2s ease;
+    background:rgba(255,255,255,0.03);
+  }
+  .dropzone.dragover { border-color:var(--accent); background:rgba(34,211,238,0.08); }
+  .dropzone input { display:none; }
+  .btn {
+    display:inline-block; padding:10px 14px; border-radius:10px; border:1px solid rgba(255,255,255,0.2);
+    background:var(--muted); color:#fff; text-decoration:none; cursor:pointer; font-weight:600;
+  }
+  .grid { display:grid; gap:10px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  canvas { background:#111827; border-radius:12px; width:100%; height:auto; image-rendering: pixelated; }
+  .stat { padding:6px 10px; background:rgba(255,255,255,0.07); border-radius:8px; }
+  .hint { opacity:0.85; font-size:14px; }
+  label.inline { display:flex; align-items:center; gap:8px; }
+  @media (max-width: 920px) { .wrap { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="card">
+      <h2 class="title">Entrada</h2>
+      <div id="drop" class="dropzone">
+        <p><strong>Arraste e solte</strong> um PNG aqui</p>
+        <p class="hint">ou</p>
+        <label class="btn">
+          Escolher arquivo
+          <input id="file" type="file" accept="image/png" />
+        </label>
+        <p class="hint" style="margin-top:10px">
+          Regras: substitui <span class="mono">#ff00ff</span> por transparente e divide em quadrantes de 32px no eixo Y.
+        </p>
+      </div>
+
+      <div class="grid" style="margin-top:14px">
+        <div class="row">
+          <div class="stat"><strong>Largura:</strong> <span id="w">—</span> px</div>
+          <div class="stat"><strong>Altura:</strong> <span id="h">—</span> px</div>
+          <div class="stat"><strong>Quadrantes detectados:</strong> <span id="frames">—</span></div>
+          <div class="stat"><strong>Quadrantes exibidos:</strong> <span id="framesShown">—</span></div>
+        </div>
+
+        <div class="row">
+          <label class="stat">Duração por quadro:
+            <select id="frameDur" class="btn" style="margin-left:8px">
+              <option value="1000" selected>1.0s</option>
+              <option value="500">0.5s</option>
+              <option value="250">0.25s</option>
+              <option value="125">0.125s</option>
+            </select>
+          </label>
+          <button id="play" class="btn">▶️ Reproduzir</button>
+          <button id="pause" class="btn">⏸️ Pausar</button>
+          <button id="exportPngs" class="btn" title="Exporta PNGs dos frames atuais">⬇️ Exportar frames</button>
+        </div>
+
+        <!-- Novo controle -->
+        <div class="row">
+          <label class="inline">
+            <input type="checkbox" id="overlayShiftCompress" />
+            <span class="stat">Overlay (shift 32px + compactar 2 em 2)</span>
+          </label>
+          <span class="hint">
+            Ativo: duplica a imagem, desloca 32px à esquerda com <span class="mono">multiply</span>, e descarta cada segundo quadrante (compacta a sequência).
+          </span>
+        </div>
+
+        <div class="hint" id="msg"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 class="title">Pré‑visualização</h2>
+      <canvas id="preview" width="320" height="320"></canvas>
+      <div class="row" style="margin-top:10px">
+        <div class="stat"><strong>Quadro atual:</strong> <span id="cur">—</span></div>
+        <div class="stat"><strong>Total:</strong> <span id="tot">—</span></div>
+      </div>
+    </section>
+
+    <section class="card" style="grid-column: 1 / -1;">
+      <h2 class="title">Sprite processado</h2>
+      <canvas id="processed" width="10" height="10" title="Canvas base com magenta→transparente"></canvas>
+      <h2 class="title" style="margin-top:12px">Sprite composto (overlay aplicado)</h2>
+      <canvas id="composited" width="10" height="10" title="Canvas com overlay 32px à esquerda (multiply)"></canvas>
+    </section>
+  </div>
+
+<script>
+(function(){
+  const drop = document.getElementById('drop');
+  const fileInput = document.getElementById('file');
+
+  const preview = document.getElementById('preview');
+  const ctxPrev = preview.getContext('2d');
+
+  const processedCanvas = document.getElementById('processed');
+  const compositedCanvas = document.getElementById('composited');
+
+  const wEl = document.getElementById('w');
+  const hEl = document.getElementById('h');
+  const framesEl = document.getElementById('frames');
+  const framesShownEl = document.getElementById('framesShown');
+  const curEl = document.getElementById('cur');
+  const totEl = document.getElementById('tot');
+  const frameDurSel = document.getElementById('frameDur');
+  const btnPlay = document.getElementById('play');
+  const btnPause = document.getElementById('pause');
+  const btnExport = document.getElementById('exportPngs');
+  const overlayShiftCompressChk = document.getElementById('overlayShiftCompress');
+
+  const TILE = 32;   // 32px
+  const FRAME_H = 32;// quadrantes no eixo Y
+  let sourceW = 0, sourceH = 0;
+
+  let rawFrames = [];    // ImageData[] dos quadrantes do processedCanvas
+  let shownFrames = [];  // ImageData[] usados na preview (normal ou compactado)
+  let frameIndex = 0;
+  let timer = null;
+  let frameDurationMs = parseInt(frameDurSel.value, 10);
+  const msg = document.getElementById('msg');
+
+  // Utils
+  function info(t){ msg.style.color = '#a7f3d0'; msg.textContent = t; }
+  function warn(t){ msg.style.color = '#fde68a'; msg.textContent = t; }
+  function error(t){ msg.style.color = '#fecaca'; msg.textContent = t; }
+
+  function fileToImage(file){
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = reject;
+      img.src = url;
+    });
+  }
+
+  // Passo 1: Magenta (#ff00ff) -> alpha 0
+  function replaceMagentaToAlpha(img){
+    const cw = img.naturalWidth, ch = img.naturalHeight;
+    processedCanvas.width = cw; processedCanvas.height = ch;
+    const pctx = processedCanvas.getContext('2d');
+    pctx.clearRect(0,0,cw,ch);
+    pctx.drawImage(img, 0, 0);
+    const imageData = pctx.getImageData(0,0,cw,ch);
+    const d = imageData.data;
+    for (let i=0;i<d.length;i+=4){
+      const r=d[i], g=d[i+1], b=d[i+2];
+      if (r===255 && g===0 && b===255) d[i+3] = 0;
+    }
+    pctx.putImageData(imageData, 0, 0);
+    return { ctx:pctx, width:cw, height:ch };
+  }
+
+  // Passo 2 (opcional): duplicar e deslocar 32px à esquerda com multiply
+  function buildCompositedCanvas(applyOverlay){
+    const cw = processedCanvas.width, ch = processedCanvas.height;
+    compositedCanvas.width = cw; compositedCanvas.height = ch;
+    const cctx = compositedCanvas.getContext('2d');
+    cctx.clearRect(0,0,cw,ch);
+
+    // base
+    cctx.globalCompositeOperation = 'source-over';
+    cctx.drawImage(processedCanvas, 0, 0);
+
+    if (applyOverlay){
+      // overlay deslocado 32px à esquerda em cima da base
+      cctx.globalCompositeOperation = 'multiply';
+      // Desenhar deslocado à esquerda: origem -32 => conteúdo “anda” para a esquerda
+      cctx.drawImage(processedCanvas, -TILE, 0);
+      cctx.globalCompositeOperation = 'source-over';
+    }
+    return cctx;
+  }
+
+  // Cortar quadrantes 32px ao longo do Y
+  function sliceFrames(ctx, width, height){
+    const total = Math.floor(height / FRAME_H);
+    if (height % FRAME_H !== 0){
+      warn(`Altura (${height}px) não múltipla de ${FRAME_H}px. Serão usados ${total} quadrantes completos.`);
+    }
+    const out = [];
+    for (let i=0;i<total;i++){
+      const sy = i * FRAME_H;
+      const fr = ctx.getImageData(0, sy, width, FRAME_H);
+      out.push(fr);
+    }
+    return out;
+  }
+
+  // Compactar sequência “2 em 2”: mantém 0,2,4,6...
+  function compressEveryTwo(frames){
+    const out = [];
+    for (let i=0;i<frames.length;i+=2){
+      out.push(frames[i]);
+    }
+    return out;
+  }
+
+  // Reconstroi os frames exibidos conforme checkbox
+  function refreshShownFrames(){
+    const applyOverlay = overlayShiftCompressChk.checked;
+
+    // Regera o canvas composto conforme o overlay atual
+    const cctx = buildCompositedCanvas(applyOverlay);
+    const width = compositedCanvas.width, height = compositedCanvas.height;
+
+    // Fatia a partir do canvas composto (se overlay ativo, ele já está aplicado)
+    const framesFromComposited = sliceFrames(cctx, width, height);
+
+    // Se overlay ativo, descarta cada segundo quadrante (compactar)
+    shownFrames = applyOverlay ? compressEveryTwo(framesFromComposited)
+                               : framesFromComposited;
+
+    framesEl.textContent = String(framesFromComposited.length);
+    framesShownEl.textContent = String(shownFrames.length);
+    totEl.textContent = String(shownFrames.length);
+
+    frameIndex = 0;
+    if (shownFrames.length) drawFrame(0);
+  }
+
+  // Desenha frame atual
+  function drawFrame(index){
+    if (!shownFrames.length) return;
+    const frame = shownFrames[index % shownFrames.length];
+
+    preview.width = frame.width;
+    preview.height = frame.height;
+    ctxPrev.globalCompositeOperation = 'source-over';
+    ctxPrev.putImageData(frame, 0, 0);
+
+    curEl.textContent = String((index % shownFrames.length) + 1);
+    totEl.textContent = String(shownFrames.length);
+  }
+
+  // Playback
+  function play(){
+    if (!shownFrames.length) return;
+    if (timer) clearInterval(timer);
+    timer = setInterval(() => {
+      frameIndex = (frameIndex + 1) % shownFrames.length;
+      drawFrame(frameIndex);
+    }, frameDurationMs);
+  }
+  function pause(){ if (timer){ clearInterval(timer); timer = null; } }
+
+  // Exportar frames atuais como PNG
+  async function exportFrames(){
+    if (!shownFrames.length){ warn('Nenhum frame para exportar.'); return; }
+    for(let i=0;i<shownFrames.length;i++){
+      const c = document.createElement('canvas');
+      c.width = shownFrames[i].width; c.height = shownFrames[i].height;
+      const cctx = c.getContext('2d');
+      cctx.putImageData(shownFrames[i], 0, 0);
+      const url = c.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `frame_${String(i+1).padStart(2,'0')}.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+    info('Frames exportados como PNG individual.');
+  }
+
+  // Handle arquivo
+  async function handleFile(file){
+    if (!file || file.type !== 'image/png'){
+      error('Envie um arquivo PNG válido.');
+      return;
+    }
+    try{
+      pause();
+      info('Processando imagem...');
+      const img = await fileToImage(file);
+
+      // Magenta -> transparente
+      const { width, height } = replaceMagentaToAlpha(img);
+      sourceW = width; sourceH = height;
+      wEl.textContent = String(width);
+      hEl.textContent = String(height);
+
+      // Gera composição e frames conforme estado atual do overlay
+      refreshShownFrames();
+
+      if (!shownFrames.length){
+        warn('Nenhum quadrante detectado. Verifique se a altura ≥ 32px.');
+      } else {
+        info('Pronto. Use ▶️ para animar. Toggle do Overlay aplica o shift + compress.');
+      }
+    } catch(e){
+      console.error(e);
+      error('Falha ao processar a imagem.');
+    }
+  }
+
+  // Eventos
+  ['dragenter', 'dragover'].forEach(evt =>
+    drop.addEventListener(evt, e => { e.preventDefault(); drop.classList.add('dragover'); })
+  );
+  ['dragleave', 'drop'].forEach(evt =>
+    drop.addEventListener(evt, e => { e.preventDefault(); drop.classList.remove('dragover'); })
+  );
+  drop.addEventListener('drop', e => {
+    const f = e.dataTransfer.files?.[0];
+    handleFile(f);
+  });
+  drop.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', e => handleFile(e.target.files?.[0]));
+
+  frameDurSel.addEventListener('change', () => {
+    frameDurationMs = parseInt(frameDurSel.value, 10);
+    if (timer){ play(); }
+  });
+  btnPlay.addEventListener('click', play);
+  btnPause.addEventListener('click', pause);
+  btnExport.addEventListener('click', exportFrames);
+
+  // Ao alternar o overlay, recompor e refatiar
+  overlayShiftCompressChk.addEventListener('change', () => {
+    if (processedCanvas.width === 0) return;
+    refreshShownFrames();
+  });
+
+  info('Arraste um PNG com fundo magenta (#ff00ff) para começar.');
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Simulador de Sprites (32px Y, #ff00ff → transparente)</title>
+<style>
+  :root { --bg:#0f172a; --muted:#1f2937; --text:#e5e7eb; --accent:#22d3ee; }
+  html, body { height:100%; }
+  body {
+    margin:0; font-family:system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+    background:var(--bg); color:var(--text); display:flex; align-items:center; justify-content:center;
+  }
+  .wrap {
+    width:min(1000px, 92vw);
+    display:grid; gap:16px;
+    grid-template-columns: 1fr 1fr;
+    padding-top: 600px;
+  }
+  .card {
+    background:linear-gradient(180deg, rgba(255,255,255,0.05), rgba(255,255,255,0.02));
+    border:1px solid rgba(255,255,255,0.08);
+    border-radius:16px; padding:16px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.25);
+  }
+  .title { font-weight:700; font-size:18px; margin:0 0 8px; color:#fff; }
+  .dropzone {
+    border:2px dashed rgba(255,255,255,0.25);
+    border-radius:14px; padding:20px; text-align:center; transition:0.2s ease;
+    background:rgba(255,255,255,0.03);
+  }
+  .dropzone.dragover { border-color: var(--accent); background: rgba(34,211,238,0.08); }
+  .dropzone input { display:none; }
+  .btn {
+    display:inline-block; padding:10px 14px; border-radius:10px; border:1px solid rgba(255,255,255,0.2);
+    background:var(--muted); color:#fff; text-decoration:none; cursor:pointer; font-weight:600;
+  }
+  .grid { display:grid; gap:10px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  canvas { background:#111827; border-radius:12px; width:100%; height:auto; image-rendering: pixelated; }
+  .stat { padding:6px 10px; background:rgba(255,255,255,0.07); border-radius:8px; }
+  .hint { opacity:0.8; font-size:14px; }
+  @media (max-width: 880px) { .wrap { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="card">
+      <h2 class="title">Entrada</h2>
+      <div id="drop" class="dropzone">
+        <p><strong>Arraste e solte</strong> um PNG aqui</p>
+        <p class="hint">ou</p>
+        <label class="btn">
+          Escolher arquivo
+          <input id="file" type="file" accept="image/png" />
+        </label>
+        <p class="hint" style="margin-top:10px">Regras: substitui <span class="mono">#ff00ff</span> por transparente e divide em quadros de 32px ao longo do eixo Y.</p>
+      </div>
+      <div class="grid" style="margin-top:14px">
+        <div class="row">
+          <div class="stat"><strong>Largura:</strong> <span id="w">—</span> px</div>
+          <div class="stat"><strong>Altura:</strong> <span id="h">—</span> px</div>
+          <div class="stat"><strong>Quadros (32px):</strong> <span id="frames">—</span></div>
+        </div>
+        <div class="row">
+          <label class="stat">Duração por quadro:
+            <select id="frameDur" class="btn" style="margin-left:8px">
+              <option value="1000" selected>1.0s</option>
+              <option value="500">0.5s</option>
+              <option value="250">0.25s</option>
+              <option value="125">0.125s</option>
+            </select>
+          </label>
+          <button id="play" class="btn">▶️ Reproduzir</button>
+          <button id="pause" class="btn">⏸️ Pausar</button>
+          <button id="exportGif" class="btn" title="Exporta uma sequência PNG de quadros em um ZIP">⬇️ Exportar frames</button>
+        </div>
+        <div class="hint" id="msg"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 class="title">Pré‑visualização</h2>
+      <canvas id="preview" width="320" height="320"></canvas>
+      <div class="row" style="margin-top:10px">
+        <div class="stat"><strong>Quadro atual:</strong> <span id="cur">—</span></div>
+        <div class="stat"><strong>Total:</strong> <span id="tot">—</span></div>
+      </div>
+    </section>
+
+    <section class="card" style="grid-column: 1 / -1;">
+      <h2 class="title">Sprite processado (magenta → transparente)</h2>
+      <canvas id="processed" width="10" height="10"></canvas>
+    </section>
+  </div>
+
+<script>
+(function(){
+  const drop = document.getElementById('drop');
+  const fileInput = document.getElementById('file');
+  const preview = document.getElementById('preview');
+  const processedCanvas = document.getElementById('processed');
+  const ctxPrev = preview.getContext('2d');
+  const msg = document.getElementById('msg');
+
+  const wEl = document.getElementById('w');
+  const hEl = document.getElementById('h');
+  const framesEl = document.getElementById('frames');
+  const curEl = document.getElementById('cur');
+  const totEl = document.getElementById('tot');
+  const frameDurSel = document.getElementById('frameDur');
+  const btnPlay = document.getElementById('play');
+  const btnPause = document.getElementById('pause');
+  const btnExport = document.getElementById('exportGif');
+
+  const FRAME_H = 32; // tamanho do quadro no eixo Y
+  let frames = [];    // array de ImageData dos frames
+  let frameIndex = 0;
+  let timer = null;
+  let frameDurationMs = parseInt(frameDurSel.value, 10);
+
+  // Utilitário: lê arquivo como Image
+  function fileToImage(file){
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = reject;
+      img.src = url;
+    });
+  }
+
+  // Processa magenta (#ff00ff) → alpha 0
+  function replaceMagentaToAlpha(img){
+    const cw = img.naturalWidth, ch = img.naturalHeight;
+    processedCanvas.width = cw; processedCanvas.height = ch;
+    const pctx = processedCanvas.getContext('2d');
+    pctx.clearRect(0,0,cw,ch);
+    pctx.drawImage(img, 0, 0);
+
+    const imageData = pctx.getImageData(0,0,cw,ch);
+    const d = imageData.data;
+
+    for(let i=0; i<d.length; i+=4){
+      const r = d[i], g = d[i+1], b = d[i+2];
+      // match exato #ff00ff
+      if (r === 255 && g === 0 && b === 255){
+        d[i+3] = 0; // alpha 0
+      }
+    }
+    pctx.putImageData(imageData, 0, 0);
+    return { ctx: pctx, width: cw, height: ch };
+  }
+
+  // Corta frames verticais de 32px
+  function sliceFrames(ctx, width, height){
+    const total = Math.floor(height / FRAME_H);
+    if (height % FRAME_H !== 0){
+      warn(`Altura (${height}px) não múltipla de ${FRAME_H}px. Serão usados ${total} quadros completos.`);
+    }
+    const arr = [];
+    for(let i=0; i<total; i++){
+      const sy = i * FRAME_H;
+      const frameData = ctx.getImageData(0, sy, width, FRAME_H);
+      arr.push(frameData);
+    }
+    return arr;
+  }
+
+  // Renderiza um frame no canvas de preview
+  function drawFrame(index){
+    if (!frames.length) return;
+    const frame = frames[index % frames.length];
+    // Ajusta canvas de preview para manter proporção de pixel
+    preview.width = frame.width;
+    preview.height = frame.height;
+    ctxPrev.putImageData(frame, 0, 0);
+    curEl.textContent = String((index % frames.length) + 1);
+    totEl.textContent = String(frames.length);
+  }
+
+  // Animação
+  function play(){
+    if (!frames.length) return;
+    if (timer) clearInterval(timer);
+    timer = setInterval(() => {
+      frameIndex = (frameIndex + 1) % frames.length;
+      drawFrame(frameIndex);
+    }, frameDurationMs);
+  }
+  function pause(){
+    if (timer) { clearInterval(timer); timer = null; }
+  }
+
+  // Mensagens
+  function info(t){ msg.style.color = '#a7f3d0'; msg.textContent = t; }
+  function warn(t){ msg.style.color = '#fde68a'; msg.textContent = t; }
+  function error(t){ msg.style.color = '#fecaca'; msg.textContent = t; }
+
+  // Exporta frames como PNGs dentro de um ZIP
+  async function exportFrames(){
+    if (!frames.length){ warn('Nenhum frame para exportar.'); return; }
+    // zip simples sem libs externas
+    // Estratégia: gerar vários PNGs como dataURL e oferecer múltiplos downloads ou um .zip minimalista.
+    // Para simplificar sem libs, baixaremos arquivos individualmente com nomes sequenciais.
+    // Dica: use um gerenciador de downloads ou uma extensão para agrupar.
+    for(let i=0;i<frames.length;i++){
+      const c = document.createElement('canvas');
+      c.width = frames[i].width; c.height = frames[i].height;
+      const cctx = c.getContext('2d');
+      cctx.putImageData(frames[i], 0, 0);
+      const url = c.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `frame_${String(i+1).padStart(2,'0')}.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+    info('Frames exportados como PNG individual.');
+  }
+
+  // Carregamento principal
+  async function handleFile(file){
+    if (!file || file.type !== 'image/png'){
+      error('Envie um arquivo PNG válido.');
+      return;
+    }
+    try{
+      pause();
+      info('Processando imagem...');
+      const img = await fileToImage(file);
+      const { ctx, width, height } = replaceMagentaToAlpha(img);
+      frames = sliceFrames(ctx, width, height);
+      frameIndex = 0;
+
+      wEl.textContent = String(width);
+      hEl.textContent = String(height);
+      framesEl.textContent = String(frames.length);
+      totEl.textContent = String(frames.length);
+      if (!frames.length){
+        warn('Nenhum quadro detectado. Verifique se a altura ≥ 32px.');
+        ctxPrev.clearRect(0,0,preview.width,preview.height);
+        return;
+      }
+      drawFrame(0);
+      info('Pronto. Use ▶️ para animar.');
+    } catch(e){
+      console.error(e);
+      error('Falha ao processar a imagem.');
+    }
+  }
+
+  // Eventos drag-and-drop
+  ['dragenter', 'dragover'].forEach(evt =>
+    drop.addEventListener(evt, e => { e.preventDefault(); drop.classList.add('dragover'); })
+  );
+  ['dragleave', 'drop'].forEach(evt =>
+    drop.addEventListener(evt, e => { e.preventDefault(); drop.classList.remove('dragover'); })
+  );
+  drop.addEventListener('drop', e => {
+    const f = e.dataTransfer.files?.[0];
+    handleFile(f);
+  });
+  drop.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', e => handleFile(e.target.files?.[0]));
+
+  // Controles
+  frameDurSel.addEventListener('change', () => {
+    frameDurationMs = parseInt(frameDurSel.value, 10);
+    if (timer){ play(); }
+  });
+  btnPlay.addEventListener('click', play);
+  btnPause.addEventListener('click', pause);
+  btnExport.addEventListener('click', exportFrames);
+
+  // Mensagem inicial
+  info('Arraste um PNG com fundo magenta (#ff00ff) para começar.');
+})();
+</script>
+</body>
+</html>
